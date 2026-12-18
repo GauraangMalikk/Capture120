@@ -1,5 +1,4 @@
 import AVFoundation
-import ScreenCaptureKit
 import SwiftUI
 
 @main
@@ -7,22 +6,28 @@ struct MacFrameGenApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        Window("MacFrameGen", id: "main") {
+        Window("Capture120", id: "main") {
             ContentView().environmentObject(model)
         }
         .windowResizability(.contentSize)
         .commands {
-            CommandMenu("Frame Gen") {
+            CommandMenu("Picture") {
                 Button(model.running ? "Stop" : "Start") { model.toggleRunning() }
                     .keyboardShortcut(.return, modifiers: .command)
                 Toggle("Frame Generation", isOn: $model.interpolationEnabled)
                     .keyboardShortcut("g", modifiers: .command)
+                Toggle("Improved Picture", isOn: $model.picture.enhanced)
+                    .keyboardShortcut("p", modifiers: .command)
                 Toggle("Show FPS", isOn: $model.showFPSOverlay)
                     .keyboardShortcut("f", modifiers: .command)
+                Divider()
+                Button("Record 2 Seconds for Tuning") { model.recordForTuning() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(!model.running)
             }
         }
 
-        MenuBarExtra("MacFrameGen", systemImage: "film.stack") {
+        MenuBarExtra("Capture120", systemImage: "gamecontroller") {
             Button(model.running ? "Stop" : "Start") { model.toggleRunning() }
             Toggle("Frame Generation", isOn: $model.interpolationEnabled)
             Divider()
@@ -34,19 +39,27 @@ struct MacFrameGenApp: App {
 
 @MainActor
 final class AppModel: ObservableObject {
-    enum SourceKind: String, CaseIterable, Identifiable {
-        case captureCard = "Capture card"
-        case window = "Game window"
-        var id: String { rawValue }
+    /// Sharpness and edge smoothing are remembered.
+    @Published var picture = AppModel.savedPicture() {
+        didSet {
+            engine.picture = picture
+            if picture.enhanced != oldValue.enhanced { EventLog.write("improved picture \(picture.enhanced ? "on" : "off")") }
+            UserDefaults.standard.set(picture.sharpness, forKey: "sharpness")
+            UserDefaults.standard.set(picture.smoothing, forKey: "smoothing")
+        }
     }
 
-    @Published var sourceKind: SourceKind = .captureCard
+    private static func savedPicture() -> PictureSettings {
+        var p = PictureSettings()
+        if let v = UserDefaults.standard.object(forKey: "sharpness") as? Float { p.sharpness = v }
+        if let v = UserDefaults.standard.object(forKey: "smoothing") as? Float { p.smoothing = v }
+        return p
+    }
+
     @Published var cards: [AVCaptureDevice] = []
     @Published var audioInputs: [AVCaptureDevice] = []
     @Published var cardID = ""
     @Published var audioID = ""          // "" = no audio
-    @Published var windows: [SCWindow] = []
-    @Published var windowID: CGWindowID = 0
     @Published var multiplier = 2
     @Published var backend: InterpolatorBackend = .shader
     @Published var lowLatency = true { didSet { engine.lowLatency = lowLatency } }
@@ -63,6 +76,8 @@ final class AppModel: ObservableObject {
 
     /// Testing aid: `--fullscreen` puts the output window into full screen on start.
     private var fullscreenOnStart = false
+    /// Testing aid: `--demo <picture>` plays a moving still instead of the capture card.
+    private var demoPath: String?
 
     private func applyColor() {
         engine.color = ColorAdjust(strength: brightenHDR ? Float(brightenStrength) : 0)
@@ -75,34 +90,68 @@ final class AppModel: ObservableObject {
     /// While running, keeps the display and the Mac awake (no screen saver or sleep while you play
     /// with a controller and never touch the Mac), and keeps macOS from throttling the app.
     private var keepAwake: NSObjectProtocol?
+    private var idle = IdleWatch()
 
     private func updateKeepAwake() {
-        if running, keepAwake == nil {
-            keepAwake = ProcessInfo.processInfo.beginActivity(
-                options: [.idleDisplaySleepDisabled, .userInitiated, .latencyCritical],
-                reason: "MacFrameGen is showing the capture card")
-        } else if !running, let token = keepAwake {
-            ProcessInfo.processInfo.endActivity(token)
-            keepAwake = nil
+        if let token = keepAwake { ProcessInfo.processInfo.endActivity(token); keepAwake = nil }
+        guard running else { return }
+        // Resting (no game for a while): still not throttled, so it notices the game, but the screen may sleep.
+        keepAwake = ProcessInfo.processInfo.beginActivity(
+            options: idle.resting ? [.userInitiatedAllowingIdleSystemSleep] : [.idleDisplaySleepDisabled, .userInitiated, .latencyCritical],
+            reason: idle.resting ? "Capture120 is waiting for a game" : "Capture120 is showing the capture card")
+    }
+    /// No game for 10 minutes: the screen may sleep. For 30: stop, so the card, the sound and the Mac get their rest too.
+    private func checkIdle(_ gameFPS: Double) {
+        guard running, let action = idle.saw(gameFPS: gameFPS, at: ProcessInfo.processInfo.systemUptime) else { return }
+        switch action {
+        case .rest:
+            EventLog.write("no game for \(Int(IdleWatch.restAfter / 60)) minutes: resting, the screen may sleep")
+            updateKeepAwake()
+        case .wake:
+            EventLog.write("the game is back")
+            updateKeepAwake()
+        case .stop:
+            engine.stop(reason: "Stopped by itself: no game for \(Int(IdleWatch.stopAfter / 60)) minutes. Press Start to play again.")
         }
     }
     @Published var starting = false
     @Published var stats = FrameGenStats()
     @Published var message: String?
-    @Published var interpolationEnabled = true { didSet { engine.interpolationEnabled = interpolationEnabled } }
+    @Published var interpolationEnabled = true {
+        didSet {
+            engine.interpolationEnabled = interpolationEnabled
+            if interpolationEnabled != oldValue { EventLog.write("frame generation \(interpolationEnabled ? "on" : "off")") }
+        }
+    }
     @Published var dropRepeats = true { didSet { engine.dropRepeats = dropRepeats } }
-    @Published var showFPSOverlay = true { didSet { engine.showFPSOverlay = showFPSOverlay } }
+    @Published var showFPSOverlay = false { didSet { engine.showFPSOverlay = showFPSOverlay } }
 
     private let engine = FrameGenEngine()
+    private let watch = ConnectionWatch()
+    private var lastStats = Date.distantPast
 
     init() {
+        EventLog.write("app opened \(AppVersion.display)")
+        watch.onDrop = { [weak self] what in
+            guard let self, running else { return }
+            engine.stop(reason: "Stopped: \(what). Everything on the dock can drop at once. Wait until it's calm, then press Start.")
+        }
+        watch.onChange = { [weak self] in self?.refreshDevices() }
+        watch.cardID = { [weak self] in self?.cardID ?? "" }
         // Testing aid: `--autostart [--log <file>]` starts the capture card right away and logs stats.
         let args = ProcessInfo.processInfo.arguments
         let logPath = args.firstIndex(of: "--log").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
         engine.onStats = { [weak self] s in
             self?.stats = s
+            self?.checkIdle(s.uniqueFPS)
+            if let self, running, !idle.resting, Date().timeIntervalSince(lastStats) >= 60 {
+                lastStats = Date()
+                // No frame reached the screen in that second (window hidden, or just switching): there is no delay to report.
+                let delay = s.latencyMs < 1 ? "delay not measured" : "\(Int(s.latencyMs.rounded())) ms (plan \(Int(s.planMs.rounded())) + wait \(Int(s.waitMs.rounded())) + screen \(Int(s.screenMs.rounded())), start \(Int(s.leadMs.rounded())) before, shortened \(s.shortened)×)"
+                EventLog.write("game \(Int(s.uniqueFPS.rounded())) → \(Int(s.outputFPS.rounded())) fps, \(delay), frame \(String(format: "%.1f", s.interpolationMs)) ms, picture \(String(format: "%.1f", s.pictureMs)) ms, drawn \(s.drawnSize), missed \(s.missedRefreshes)")
+            }
             if let logPath {
-                let line = "in \(String(format: "%.1f", s.inputFPS)) unique \(String(format: "%.1f", s.uniqueFPS)) out \(String(format: "%.1f", s.outputFPS)) interp \(String(format: "%.1f", s.interpolationMs))ms \(s.resolution) \(s.displayHz)Hz ticks \(s.refreshes) gen \(s.generated) missed \(s.missedRefreshes) drawableWait \(String(format: "%.1f", s.drawableWaitMs))ms latency \(String(format: "%.1f", s.latencyMs))ms (delivery \(String(format: "%.1f", s.deliveryMs)) budget \(String(format: "%.1f", s.budgetMs))) \(s.backend) render \(s.renderResolution) toneMappedHDR \(s.toneMappedHDR) \(s.lastError ?? "")\n"
+                let line = "in \(String(format: "%.1f", s.inputFPS)) unique \(String(format: "%.1f", s.uniqueFPS)) out \(String(format: "%.1f", s.outputFPS)) interp \(String(format: "%.1f", s.interpolationMs))ms \(s.resolution) \(s.displayHz)Hz ticks \(s.refreshes) gen \(s.generated) missed \(s.missedRefreshes) drawableWait \(String(format: "%.1f", s.drawableWaitMs))ms latency \(String(format: "%.1f", s.latencyMs))ms (plan \(String(format: "%.1f", s.planMs)) wait \(String(format: "%.1f", s.waitMs)) screen \(String(format: "%.1f", s.screenMs)); delivery \(String(format: "%.1f", s.deliveryMs)) budget \(String(format: "%.1f", s.budgetMs))) \(s.backend) picture \(String(format: "%.2f", s.pictureMs))ms drawn \(s.drawnSize) render \(s.renderResolution) toneMappedHDR \(s.toneMappedHDR) \(s.lastError ?? "")\n"
                 Self.append(line, to: logPath)
             }
         }
@@ -111,6 +160,8 @@ final class AppModel: ObservableObject {
             if args.contains("--apple") { backend = .apple }
             if args.contains("--brighten") { brightenHDR = true }
             fullscreenOnStart = args.contains("--fullscreen")
+            if let i = args.firstIndex(of: "--demo"), args.indices.contains(i + 1) { demoPath = args[i + 1] }
+            if args.contains("--plain") { picture.enhanced = false }
             if args.contains("--no-brighten") { brightenHDR = false }
             if args.contains("--safe-timing") { lowLatency = false }
             if let i = args.firstIndex(of: "--record"), args.indices.contains(i + 2) {
@@ -125,6 +176,7 @@ final class AppModel: ObservableObject {
         }
         engine.onStopped = { [weak self] reason in
             self?.running = false
+            EventLog.write("stopped\(reason.map { ": " + $0 } ?? "")")
             self?.stats = FrameGenStats()
             if let reason { self?.message = reason }
         }
@@ -135,8 +187,11 @@ final class AppModel: ObservableObject {
     func refreshDevices() {
         cards = CaptureCardSource.videoDevices()
         audioInputs = CaptureCardSource.audioDevices()
-        if !cards.contains(where: { $0.uniqueID == cardID }) {
-            let card = cards.first { $0.localizedName.localizedCaseInsensitiveContains("capture") } ?? cards.first
+        // The capture card wins over any other camera (an iPhone's comes and goes by itself), unless it's in use.
+        let capture = cards.first { $0.localizedName.localizedCaseInsensitiveContains("capture") }
+        let chosen = cards.first { $0.uniqueID == cardID }
+        if chosen == nil || (!running && capture != nil && !(chosen!.localizedName.localizedCaseInsensitiveContains("capture"))) {
+            let card = capture ?? cards.first
             cardID = card?.uniqueID ?? ""
             audioID = card.flatMap(CaptureCardSource.matchingAudio(for:))?.uniqueID ?? ""
         }
@@ -148,20 +203,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refreshWindows() async {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            let me = ProcessInfo.processInfo.processIdentifier
-            windows = content.windows
-                .filter { $0.windowLayer == 0 && $0.frame.width >= 320 && $0.frame.height >= 200 }
-                .filter { $0.owningApplication?.processID != me }
-                .sorted { ($0.owningApplication?.applicationName ?? "") < ($1.owningApplication?.applicationName ?? "") }
-            if !windows.contains(where: { $0.windowID == windowID }) { windowID = windows.first?.windowID ?? 0 }
-            message = nil
-        } catch {
-            windows = []
-            message = "Screen Recording permission is needed for window capture. Allow MacFrameGen in System Settings › Privacy & Security › Screen & System Audio Recording, then reopen the app."
-        }
+    /// Saves the next 2 seconds of the game (60 pictures) so a problem seen on screen can be looked at frame by frame.
+    func recordForTuning() {
+        guard running else { return }
+        _ = engine.recordForTuning()
+        message = "Recording the next 2 seconds of the game to \(EventLog.framesFolderShown)."
     }
 
     func toggleRunning() {
@@ -176,39 +222,57 @@ final class AppModel: ObservableObject {
         message = nil
         engine.interpolationEnabled = interpolationEnabled
         engine.dropRepeats = dropRepeats
+        engine.showFPSOverlay = showFPSOverlay
         engine.lowLatency = lowLatency
         applyColor()
+        engine.picture = picture
 
         do {
-            switch sourceKind {
-            case .captureCard:
-                guard let card = cards.first(where: { $0.uniqueID == cardID }) else {
-                    message = "No capture card found. Plug it in and press Refresh."; return
-                }
-                let audio = audioInputs.first { $0.uniqueID == audioID }
-                let source = try CaptureCardSource(device: card, audioDevice: audio, maxLongEdge: maxLongEdge)
-                let presenter = Presenter(mode: .window, frame: Self.initialWindowFrame(width: source.width, height: source.height),
-                                          title: "\(card.localizedName) — MacFrameGen")
-                try await engine.start(source: source, presenter: presenter, multiplier: multiplier, backend: backend)
+            if let demoPath {
+                guard let demo = DemoSource(picture: demoPath) else { message = "Can't open \(demoPath)."; return }
+                // The demo only ever opens on the MacBook's own screen, never on the dock's.
+                guard let laptop = NSScreen.screens.first(where: \.isBuiltIn) else { message = "The demo needs the MacBook's own screen."; return }
+                NSApp.windows.forEach { w in if w.screen != laptop { w.setFrameOrigin(laptop.visibleFrame.origin) } }
+                let presenter = Presenter(frame: Self.initialWindowFrame(width: demo.width, height: demo.height, on: laptop), title: "Demo — Capture120")
+                let area = laptop.visibleFrame, size = presenter.window.frame.size
+                presenter.window.setFrameOrigin(NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2))
+                try await engine.start(source: demo, presenter: presenter, multiplier: multiplier, backend: backend)
                 if fullscreenOnStart { presenter.window.toggleFullScreen(nil) }
-                source.volume = volume
-                if source.sharedWithAnotherApp {
-                    message = "Another app (OBS?) is also using \(card.localizedName), so its current format is kept: \(source.formatDescription). For best results the card should run at 1080p60."
-                }
-
-            case .window:
-                guard let window = windows.first(where: { $0.windowID == windowID }) else {
-                    message = "Pick a game window first."; return
-                }
-                let source = ScreenSource(window: window, maxLongEdge: maxLongEdge)
-                let presenter = Presenter(mode: .overlay, frame: FrameGenEngine.cocoaRect(fromTopLeft: source.pointRect), title: "")
-                source.onError = { [weak self] error in
-                    Task { @MainActor in self?.engine.stop(reason: error.localizedDescription) }
-                }
-                try await engine.start(source: source, presenter: presenter, multiplier: multiplier, backend: backend,
-                                       trackWindow: (window.windowID, window.owningApplication?.processID))
-                NSRunningApplication(processIdentifier: window.owningApplication?.processID ?? 0)?.activate()
+                running = true
+                return
             }
+            let wait = watch.waitSeconds
+            if wait > 0 {
+                message = "Something on the dock just dropped. Wait \(wait) s until it's calm, then press Start."
+                EventLog.write("start refused, \(wait) s left"); return
+            }
+            guard let card = cards.first(where: { $0.uniqueID == cardID }) else {
+                message = "No capture card found. Plug it in and press Refresh."; return
+            }
+            // Two apps on one card play the game's sound twice, and this one could change the card's format.
+            if NSRunningApplication.runningApplications(withBundleIdentifier: "com.littlenginelabs.frameamp").first != nil {
+                message = "FrameAmp is open. Quit it first (⌘Q), then press Start."; return
+            }
+            let audio = audioInputs.first { $0.uniqueID == audioID }
+            let source = try CaptureCardSource(device: card, audioDevice: audio, maxLongEdge: maxLongEdge)
+            // The picture goes full screen on the big screen (the LG); these controls move to the MacBook's own screen.
+            let big = Self.bigScreen
+            let presenter = Presenter(frame: Self.initialWindowFrame(width: source.width, height: source.height, on: big ?? NSScreen.main),
+                                      title: "\(card.localizedName) — Capture120")
+            if let big {
+                let area = big.visibleFrame, size = presenter.window.frame.size
+                presenter.window.setFrameOrigin(NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2))
+                Self.moveControlsToLaptop(except: presenter.window)
+            }
+            try await engine.start(source: source, presenter: presenter, multiplier: multiplier, backend: backend)
+            if big != nil || fullscreenOnStart, !presenter.window.styleMask.contains(.fullScreen) { presenter.window.toggleFullScreen(nil) }
+            source.volume = volume
+            lastStats = .distantPast
+            EventLog.write("started: \(card.localizedName), \(source.formatDescription), \(backend.rawValue), \(multiplier)×")
+            if source.sharedWithAnotherApp {
+                message = "Another app (OBS?) is also using \(card.localizedName), so its current format is kept: \(source.formatDescription). For best results the card should run at 1080p60."
+            }
+            idle.reset()
             running = true
         } catch {
             message = error.localizedDescription
@@ -220,9 +284,23 @@ final class AppModel: ObservableObject {
         else { FileManager.default.createFile(atPath: path, contents: Data(line.utf8)) }
     }
 
+    /// The screen the game belongs on: the largest one that isn't the MacBook's own. None (a Mac with one screen): nil.
+    static var bigScreen: NSScreen? {
+        NSScreen.screens.filter { !$0.isBuiltIn }.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    }
+    /// Puts this app's own windows (the controls) in the middle of the MacBook's screen, if they are elsewhere.
+    private static func moveControlsToLaptop(except output: NSWindow) {
+        guard let laptop = NSScreen.screens.first(where: \.isBuiltIn) else { return }
+        for w in NSApp.windows where w !== output && w.isVisible && w.styleMask.contains(.titled) && !(w is NSPanel) {
+            guard w.screen != laptop, !w.styleMask.contains(.fullScreen) else { continue }
+            let area = laptop.visibleFrame, size = w.frame.size
+            w.setFrameOrigin(NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2))
+        }
+    }
+
     /// 16:9-ish window that fits comfortably on the current screen.
-    private static func initialWindowFrame(width: Int, height: Int) -> NSRect {
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    private static func initialWindowFrame(width: Int, height: Int, on screen: NSScreen? = NSScreen.main) -> NSRect {
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let scale = min(visible.width * 0.8 / Double(width), visible.height * 0.8 / Double(height), 1)
         return NSRect(x: 0, y: 0, width: Double(width) * scale, height: Double(height) * scale)
     }
@@ -233,19 +311,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("Source", selection: $model.sourceKind) {
-                ForEach(AppModel.SourceKind.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .disabled(model.running)
-
-            Group {
-                switch model.sourceKind {
-                case .captureCard: cardSection
-                case .window: windowSection
-                }
-            }
-            .disabled(model.running)
+            cardSection.disabled(model.running)
 
             Divider()
 
@@ -260,7 +326,16 @@ struct ContentView: View {
                     Text(model.backend == .apple ? "4× · 30 → 120 fps · 720p (120 Hz screen)" : "4× · 30 → 120 fps (120 Hz screen)").tag(4)
                 }
                 .disabled(model.running)
-                Toggle("Low latency (tighter timing, rare late frame)", isOn: $model.lowLatency)
+                Toggle("Improved picture (⌘P to compare on/off)", isOn: $model.picture.enhanced)
+                if model.picture.enhanced {
+                    Slider(value: $model.picture.sharpness, in: 0...1) {
+                        Text("Sharpness \(Int((model.picture.sharpness * 100).rounded()))")
+                    }
+                    Slider(value: $model.picture.smoothing, in: 0...1) {
+                        Text("Edge smoothing \(Int((model.picture.smoothing * 100).rounded()))")
+                    }
+                }
+                Toggle("Low latency (off: smoother, about 8 ms slower)", isOn: $model.lowLatency)
                 Toggle("Fix console HDR (the card tone-maps it dark)", isOn: $model.brightenHDR)
                 if model.brightenHDR {
                     Slider(value: $model.brightenStrength, in: 0...1) {
@@ -273,10 +348,11 @@ struct ContentView: View {
                 }
                 Toggle("Generate frames (⌘G to compare on/off)", isOn: $model.interpolationEnabled)
                 Toggle("Show FPS on the output (⌘F)", isOn: $model.showFPSOverlay)
-                Toggle("Drop repeated frames (needed for 30 fps games on a 60 fps card)", isOn: $model.dropRepeats)
-                if model.sourceKind == .captureCard {
-                    Slider(value: $model.volume, in: 0...1) { Text("Game volume") }
-                }
+                Toggle("Drop repeated frames (keep on for 30 fps games)", isOn: $model.dropRepeats)
+                Slider(value: $model.volume, in: 0...1) { Text("Game volume") }
+                Button("Record 2 s for tuning (⌘⇧R)") { model.recordForTuning() }
+                    .disabled(!model.running)
+                    .help("Saves the next 2 seconds of the game to \(EventLog.framesFolderShown), to look at a problem frame by frame")
             }
 
             HStack {
@@ -298,9 +374,6 @@ struct ContentView: View {
         }
         .padding(20)
         .frame(width: 460)
-        // Only touch ScreenCaptureKit when window capture is chosen; listing windows triggers the
-        // Screen Recording prompt, which capture-card users don't need.
-        .task(id: model.sourceKind) { if model.sourceKind == .window { await model.refreshWindows() } }
     }
 
     private var cardSection: some View {
@@ -320,26 +393,12 @@ struct ContentView: View {
         }
     }
 
-    private var windowSection: some View {
-        Form {
-            HStack {
-                Picker("Window", selection: $model.windowID) {
-                    if model.windows.isEmpty { Text("No windows").tag(CGWindowID(0)) }
-                    ForEach(model.windows, id: \.windowID) { w in
-                        Text("\(w.owningApplication?.applicationName ?? "?") — \(w.title ?? "")").tag(w.windowID)
-                    }
-                }
-                Button("Refresh") { Task { await model.refreshWindows() } }
-            }
-        }
-    }
-
     private var statsView: some View {
         let s = model.stats
         return VStack(alignment: .leading, spacing: 4) {
             Text("Input \(Int(s.inputFPS.rounded())) fps · game \(Int(s.uniqueFPS.rounded())) fps → output **\(Int(s.outputFPS.rounded())) fps**")
             Text("Capture → screen **\(Int(s.latencyMs.rounded())) ms** · \(s.backend) \(String(format: "%.1f", s.interpolationMs)) ms")
-            Text("Output \(s.resolution) · game renders \(s.renderResolution.isEmpty ? "…" : (s.renderResolution.first?.isNumber == true ? "≈" + s.renderResolution : s.renderResolution)) · display \(s.displayHz) Hz")
+            Text("Drawn \(s.drawnSize) from \(s.resolution) · picture \(String(format: "%.1f", s.pictureMs)) ms · game renders \(s.renderResolution.isEmpty ? "…" : (s.renderResolution.first?.isNumber == true ? "≈" + s.renderResolution : s.renderResolution)) · display \(s.displayHz) Hz")
                 .foregroundStyle(.secondary)
             if let err = s.lastError { Text(err).foregroundStyle(.orange) }
         }
@@ -347,12 +406,13 @@ struct ContentView: View {
     }
 
     private var hint: String {
-        switch model.sourceKind {
-        case .captureCard:
-            return "The output window can go full screen (green button). Your MacBook screen runs at 120 Hz and fits 4×; a 60 Hz monitor tops out at 2×. Frame generation adds roughly one game frame of delay (~33 ms at 30 fps), so keep the console on the TV for twitchy games."
-        case .window:
-            return "Run the game windowed, capped at 30 fps. MacFrameGen covers the window with the smoothed picture; your clicks and keys still go to the game."
-        }
+        "Full screen: the green button. The LG runs at 60 Hz, so use 2×; the MacBook screen fits 4×. Generated frames add about one game frame of delay (~33 ms at 30 fps). Based on MacFrameGen by Pablo Souza (GPL 3)."
+    }
+}
+
+extension NSScreen {
+    var isBuiltIn: Bool {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { CGDisplayIsBuiltin($0) != 0 } ?? false
     }
 }
 

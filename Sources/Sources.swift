@@ -1,6 +1,5 @@
 import AVFoundation
 import CoreMedia
-import ScreenCaptureKit
 
 /// Something that delivers video frames to the engine.
 protocol FrameSource: AnyObject {
@@ -71,7 +70,7 @@ final class CaptureCardSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
 
     func start(queue: DispatchQueue, handler: @escaping (CVPixelBuffer, CMTime) -> Void) async throws {
         guard await AVCaptureDevice.requestAccess(for: .video) else {
-            throw FrameGenError.process("Camera access is off. Allow MacFrameGen in System Settings › Privacy & Security › Camera.")
+            throw FrameGenError.process("Camera access is off. Allow Capture120 in System Settings › Privacy & Security › Camera.")
         }
         // Ask before configuring: nothing may wait between beginConfiguration and commitConfiguration.
         let audioAllowed = audioDevice != nil ? await AVCaptureDevice.requestAccess(for: .audio) : false
@@ -84,7 +83,7 @@ final class CaptureCardSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
             sessionQueue.async { session.startRunning(); cont.resume() }
         }
         guard session.isRunning else {
-            throw FrameGenError.process("\(name) didn't start. If OBS or another app is using it, remove it there (in OBS, capture the MacFrameGen window instead), or unplug and replug the card.")
+            throw FrameGenError.process("\(name) didn't start. If OBS or another app is using it, remove it there (in OBS, capture the Capture120 window instead), or unplug and replug the card.")
         }
         // macOS can reset the format/frame rate when the session starts, so apply it again.
         if !sharedWithAnotherApp { try? applyFormat() }
@@ -104,7 +103,7 @@ final class CaptureCardSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
 
         let videoInput = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(videoInput) else {
-            throw FrameGenError.process("Can't use \(name): another app (OBS?) may be using it. Remove it there, or in OBS capture the MacFrameGen window instead.")
+            throw FrameGenError.process("Can't use \(name): another app (OBS?) may be using it. Remove it there, or in OBS capture the Capture120 window instead.")
         }
         session.addInput(videoInput)
 
@@ -131,6 +130,10 @@ final class CaptureCardSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
     }
 
     private func applyFormat() throws {
+        let fastest = format.videoSupportedFrameRateRanges.max { $0.maxFrameRate < $1.maxFrameRate }
+        // Already right: leave the card alone.
+        if device.activeFormat == format, fastest == nil || device.activeVideoMinFrameDuration == fastest!.minFrameDuration { return }
+        EventLog.write("card set to \(width)×\(height)")
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
         if device.activeFormat != format { device.activeFormat = format }
@@ -180,80 +183,4 @@ final class CaptureCardSource: NSObject, FrameSource, AVCaptureVideoDataOutputSa
         if !t.isValid || abs((now - t).seconds) > 0.5 { t = now }
         return t
     }
-}
-
-// MARK: - Screen / window capture (ScreenCaptureKit)
-
-final class ScreenSource: NSObject, FrameSource, SCStreamOutput, SCStreamDelegate {
-    let width: Int
-    let height: Int
-    let name: String
-    let mustCopyFrames = false
-    let filter: SCContentFilter
-    /// Window position in top-left-origin global points.
-    let pointRect: CGRect
-    var onError: ((Error) -> Void)?
-
-    private var stream: SCStream?
-    private var handler: ((CVPixelBuffer, CMTime) -> Void)?
-
-    init(window: SCWindow, maxLongEdge: Int) {
-        filter = SCContentFilter(desktopIndependentWindow: window)
-        pointRect = window.frame
-        name = window.title ?? window.owningApplication?.applicationName ?? "Window"
-        (width, height) = Self.fit(pointRect.size, scale: Double(filter.pointPixelScale), maxLongEdge: maxLongEdge)
-    }
-
-    init(display: SCDisplay, excluding apps: [SCRunningApplication], maxLongEdge: Int) {
-        filter = SCContentFilter(display: display, excludingApplications: apps, exceptingWindows: [])
-        pointRect = display.frame
-        name = "Display \(display.displayID)"
-        (width, height) = Self.fit(pointRect.size, scale: Double(filter.pointPixelScale), maxLongEdge: maxLongEdge)
-    }
-
-    /// Native pixel size, shrunk to fit the user's cap and the interpolator's limits.
-    static func fit(_ size: CGSize, scale: Double, maxLongEdge: Int) -> (Int, Int) {
-        let (maxDim, maxPixels) = Interpolator.maxSize()
-        var w = size.width * scale, h = size.height * scale
-        let f = min(1, Double(min(maxLongEdge, maxDim)) / max(w, h), (Double(maxPixels) / (w * h)).squareRoot())
-        w = (w * f / 2).rounded(.down) * 2
-        h = (h * f / 2).rounded(.down) * 2
-        return (Int(w), Int(h))
-    }
-
-    func start(queue: DispatchQueue, handler: @escaping (CVPixelBuffer, CMTime) -> Void) async throws {
-        self.handler = handler
-        let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
-        config.queueDepth = 8
-        config.showsCursor = false
-        config.scalesToFit = true
-        config.preservesAspectRatio = true
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try await stream.startCapture()
-        self.stream = stream
-    }
-
-    func stop() {
-        if let stream { Task { try? await stream.stopCapture() } }
-        stream = nil
-        handler = nil
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen,
-              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let statusRaw = attachments.first?[.status] as? Int,
-              SCFrameStatus(rawValue: statusRaw) == .complete,
-              let pb = sampleBuffer.imageBuffer
-        else { return }
-        handler?(pb, sampleBuffer.presentationTimeStamp)
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) { onError?(error) }
 }

@@ -12,6 +12,7 @@ struct FrameGenStats {
     var interpolationMs = 0.0
     var resolution = ""
     var displayHz = 0
+    var planMs = 0.0, waitMs = 0.0, screenMs = 0.0, leadMs = 0.0, shortened = 0   // the same delay in parts: planned, in line, on its way to the screen
     var latencyMs = 0.0      // capture → on screen, averaged over shown frames
     var backend = ""
     var deliveryMs = 0.0     // card timestamp → frame reaches the app
@@ -24,6 +25,8 @@ struct FrameGenStats {
     var refreshes = 0        // display-link callbacks per second
     var generated = 0        // interpolations completed per second
     var lastError: String?
+    var pictureMs = 0.0         // GPU time of the picture stage
+    var drawnSize = ""          // pixels drawn on screen
 }
 
 enum InterpolatorBackend: String, CaseIterable, Identifiable {
@@ -59,13 +62,12 @@ final class FrameGenEngine {
     /// time) instead of the slowest recent frame. Lower delay, rare late frames.
     var lowLatency: Bool {
         get { stateLock.withLock { _lowLatency } }
-        set { stateLock.withLock { _lowLatency = newValue } }
+        set { stateLock.withLock { _lowLatency = newValue }; presenter?.lateStart = newValue }
     }
 
     private(set) var source: FrameSource?
     private var presenter: Presenter?
     private var timers: [Timer] = []
-    private var trackedWindow: (id: CGWindowID, pid: pid_t?)?
 
     // Capture-queue state
     private var interpolator: FrameInterpolating?
@@ -104,8 +106,11 @@ final class FrameGenEngine {
         didSet { let c = color; captureQueue.async { self.interpolator?.color = c } }
     }
 
+    /// Sharpness and edge smoothing; can change while running.
+    var picture = PictureSettings() { didSet { presenter?.picture = picture } }
+
     /// Show the game/output FPS in the corner of the output window.
-    var showFPSOverlay = true {
+    var showFPSOverlay = false {
         didSet { if !showFPSOverlay { presenter?.setStatsText(nil) } }
     }
 
@@ -114,6 +119,16 @@ final class FrameGenEngine {
     var recordDir: String?
     var recordCount = 0
     private var recorded = 0
+    /// Records the next `count` game frames (each a new picture; ~3 MB each at 1080p) into a new folder inside
+    /// `EventLog.framesFolder`, named after the time.
+    func recordForTuning(count: Int = 60) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH-mm-ss"
+        let dir = EventLog.framesFolder + "/" + f.string(from: Date())
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        recorded = 0; recordCount = count; recordDir = dir
+        EventLog.write("recording \(count) frames for tuning")
+        return dir
+    }
 
     private func record(_ buffer: CVPixelBuffer) {
         guard let dir = recordDir, recorded < recordCount,
@@ -129,9 +144,13 @@ final class FrameGenEngine {
             let rowBytes = plane == 0 ? w : w   // CbCr: w/2 pairs × 2 bytes
             for r in 0..<CVPixelBufferGetHeightOfPlane(buffer, plane) { data.append(base + r * stride, count: rowBytes) }
         }
-        try? data.write(to: URL(fileURLWithPath: dir).appendingPathComponent(String(format: "frame_%03d.yuv", recorded)))
+        let url = URL(fileURLWithPath: dir).appendingPathComponent(String(format: "frame_%03d.yuv", recorded))
+        DispatchQueue.global(qos: .utility).async { try? data.write(to: url) }   // never makes the game wait for the disk
         recorded += 1
-        if recorded >= recordCount { recordDir = nil }
+        if recorded >= recordCount {
+            recordDir = nil
+            EventLog.write("recorded \(recorded) frames to \(dir)")
+        }
     }
 
     /// Testing aid: save one incoming frame as a PNG.
@@ -149,8 +168,7 @@ final class FrameGenEngine {
     // MARK: - Start / stop (main thread)
 
     @MainActor
-    func start(source: FrameSource, presenter: Presenter, multiplier: Int, backend: InterpolatorBackend,
-               trackWindow: (id: CGWindowID, pid: pid_t?)? = nil) async throws {
+    func start(source: FrameSource, presenter: Presenter, multiplier: Int, backend: InterpolatorBackend) async throws {
         stop()
 
         let width = source.width, height = source.height
@@ -183,7 +201,8 @@ final class FrameGenEngine {
         }
         self.source = source
         self.presenter = presenter
-        trackedWindow = trackWindow
+        presenter.picture = picture
+        presenter.lateStart = lowLatency
         presenter.onClose = { [weak self] in self?.stop() }
         presenter.show()
         displayInterval = 1 / Double(presenter.refreshRate)
@@ -199,11 +218,6 @@ final class FrameGenEngine {
         timers = [Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.reportStats(resolution) }
         }]
-        if trackWindow != nil {
-            timers.append(Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.trackWindow() }
-            })
-        }
     }
 
     @MainActor
@@ -222,23 +236,7 @@ final class FrameGenEngine {
         if wasRunning { onStopped?(reason) }
     }
 
-    // MARK: - Overlay tracking & stats (main thread)
-
-    @MainActor
-    private func trackWindow() {
-        guard let presenter, let (windowID, pid) = trackedWindow else { return }
-        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]])?.first,
-              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: boundsDict)
-        else { stop(reason: "The game window closed."); return }
-        presenter.setFrame(Self.cocoaRect(fromTopLeft: bounds))
-
-        // Only cover the game while it's the active app, so other windows stay usable.
-        let gameActive = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-        if gameActive != presenter.window.isVisible {
-            if gameActive { presenter.window.orderFrontRegardless() } else { presenter.window.orderOut(nil) }
-        }
-    }
+    // MARK: - Stats (main thread)
 
     private var lastReport = CACurrentMediaTime()
     private var previousRates: (game: Double, output: Double)?
@@ -252,7 +250,11 @@ final class FrameGenEngine {
         var stats = FrameGenStats(outputFPS: Double(presenter.takeShownCount()) / elapsed,
                                   resolution: resolution, displayHz: presenter.refreshRate)
         stats.refreshes = presenter.takeTickCount()
+        stats.pictureMs = presenter.pictureMs
+        stats.drawnSize = presenter.drawnSize
         (stats.missedRefreshes, stats.drawableWaitMs) = presenter.takePacingStats()
+        (stats.planMs, stats.waitMs, stats.screenMs, stats.leadMs) = presenter.takeDelayParts()
+        stats.shortened = presenter.shortened
         stats.latencyMs = presenter.takeAverageLatency() * 1000
         stats.renderResolution = detectQueue.sync {
             if detector.accumulatedFrames >= 20 {
@@ -291,7 +293,7 @@ final class FrameGenEngine {
             inputCount = 0; uniqueCount = 0; processTime = 0; processCount = 0
         }
         if showFPSOverlay {
-            let mode = interpolationEnabled ? "" : "  (frame gen off)"
+            let mode = (interpolationEnabled ? "" : " · frame gen off") + (picture.enhanced ? "" : " · plain picture")
             let r = stats.renderResolution
             let render = r.isEmpty ? "" : (r.first?.isNumber == true ? " · render ≈\(r)" : " · render: \(r)")
             // Average over 2 s: a 1 s window can split a real/generated pair and read 59 or 61.
@@ -301,11 +303,6 @@ final class FrameGenEngine {
             presenter.setStatsText("Game \(Int(game.rounded())) fps → \(Int(output.rounded())) fps · \(Int(stats.latencyMs.rounded())) ms\(render)\(mode)")
         }
         onStats?(stats)
-    }
-
-    static func cocoaRect(fromTopLeft r: CGRect) -> NSRect {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? r.maxY
-        return NSRect(x: r.minX, y: primaryHeight - r.maxY, width: r.width, height: r.height)
     }
 
     // MARK: - Frame pipeline (capture queue)
@@ -372,7 +369,7 @@ final class FrameGenEngine {
         // after a pause (static menus, loading), when the source is already as fast as the target
         // (60 fps menus on a 60 Hz screen), or while the previous interpolation is still running.
         guard interpolationEnabled, let prev, !busy, gap > 0.004, gap < 0.2, count >= 1 else {
-            presenter.enqueue([(showAt, real, pts)])
+            presenter.enqueue([(showAt, real, pts, false)])
             return
         }
 
@@ -383,7 +380,7 @@ final class FrameGenEngine {
             self.captureQueue.async {
                 self.busy = false
                 guard let presenter = self.presenter, let interpolator = self.interpolator else { return }
-                var batch: [(CFTimeInterval, CVPixelBuffer, CFTimeInterval)] = []
+                var batch: [(CFTimeInterval, CVPixelBuffer, CFTimeInterval, Bool)] = []
                 switch result {
                 case let .success(mids):
                     // In-between frames go evenly between the previous real frame and this one.
@@ -391,13 +388,13 @@ final class FrameGenEngine {
                     for (i, mid) in mids.enumerated() {
                         if let shown = interpolator.display(mid) {
                             let offset = step * Double(mids.count - i)
-                            batch.append((showAt - offset, shown, pts - offset))
+                            batch.append((showAt - offset, shown, pts - offset, true))
                         }
                     }
                 case let .failure(error):
                     self.lastError = error.localizedDescription
                 }
-                batch.append((showAt, real, pts))
+                batch.append((showAt, real, pts, false))
                 presenter.enqueue(batch)
 
                 let took = CACurrentMediaTime() - arrived

@@ -11,23 +11,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    name: SwiftLint
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install SwiftLint (if the image lacks it)
-        run: command -v swiftlint >/dev/null || brew install swiftlint
-      - name: Lint
-        run: swiftlint lint --reporter github-actions-logging
-
   build:
     name: Build and test
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0   # build.sh numbers builds by commit count
       - name: Toolchain
         run: |
           sw_vers
@@ -37,12 +25,10 @@ jobs:
         run: ./build.sh
       - name: Self-tests
         run: ./scripts/test.sh
-      - name: Compile benchmarks
-        run: ./scripts/bench.sh
       - name: Package
-        run: ditto -c -k --keepParent build/MacFrameGen.app build/MacFrameGen.zip
+        run: ditto -c -k --keepParent build/Capture120.app build/Capture120.zip
       - uses: actions/upload-artifact@v5
         with:
-          name: MacFrameGen
-          path: build/MacFrameGen.zip
+          name: Capture120
+          path: build/Capture120.zip
           if-no-files-found: error

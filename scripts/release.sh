@@ -1,13 +1,13 @@
 #!/bin/zsh
-# Cuts a release: scripts/release.sh 0.2.0
+# Cuts a release: scripts/release.sh 1.8.0
 #
-# Before running, move the notes from "## [Unreleased]" in CHANGELOG.md into a "## [0.2.0] - <date>"
-# section. This script then sets VERSION, commits, tags v0.2.0 and pushes; the Release workflow on
+# Before running, move the notes from "## [Unreleased]" in CHANGELOG.md into a "## [1.8.0] - <date>"
+# section. This script then sets VERSION, commits, tags v1.8.0 and pushes; the Release workflow on
 # GitHub builds, tests and publishes the release with those notes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION=${1:?usage: scripts/release.sh <version>, e.g. 0.2.0}
+VERSION=${1:?usage: scripts/release.sh <version>, e.g. 1.8.0}
 TAG="v$VERSION"
 
 [[ $VERSION =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || { echo "Version must look like 1.2.3"; exit 1; }
@@ -23,6 +23,6 @@ echo "$VERSION" > VERSION
 
 git add VERSION CHANGELOG.md
 git commit -m "Release $TAG"
-git tag -a "$TAG" -m "MacFrameGen $VERSION"
+git tag -a "$TAG" -m "Capture120 $VERSION"
 git push origin main "$TAG"
-echo "Pushed $TAG. Follow the release at https://github.com/PabloVSouza/MacFrameGen/actions"
+echo "Pushed $TAG. Follow the release at https://github.com/GauraangMalikk/Capture120/actions"

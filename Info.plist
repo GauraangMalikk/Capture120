@@ -2,16 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleIdentifier</key>
-	<string>local.macframegen</string>
-	<key>CFBundleName</key>
-	<string>MacFrameGen</string>
 	<key>CFBundleDisplayName</key>
-	<string>MacFrameGen</string>
+	<string>Capture120</string>
 	<key>CFBundleExecutable</key>
-	<string>MacFrameGen</string>
+	<string>Capture120</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.gauraang.ps5picture</string>
+	<key>CFBundleName</key>
+	<string>Capture120</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -20,13 +20,11 @@
 	<string>0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Capture120 shows the video from your capture card.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
-	<key>NSCameraUsageDescription</key>
-	<string>MacFrameGen reads video from your capture card to add generated frames.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>MacFrameGen plays your capture card's game audio.</string>
-	<key>NSScreenCaptureUsageDescription</key>
-	<string>MacFrameGen captures a game window to add generated frames.</string>
+	<string>Capture120 plays the sound from your capture card.</string>
 </dict>
 </plist>

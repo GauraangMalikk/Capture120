@@ -3,28 +3,26 @@ import CoreVideo
 import Metal
 import QuartzCore
 
-/// Shows paced output frames, either in a normal resizable window (capture card) or as a
-/// borderless click-through overlay sitting on top of a game window (screen capture).
+/// Shows paced output frames in a normal resizable window that can go full screen.
 ///
 /// Frames are drawn with Metal straight into a CAMetalLayer on each display refresh, with only two
 /// drawables in flight, so nothing queues up between "frame is due" and "frame is on screen". In
 /// full screen this also lets macOS send the layer directly to the display, skipping a compositor pass.
 final class Presenter: NSObject, NSWindowDelegate {
-    enum Mode { case window, overlay }
-    private struct Item { let time: CFTimeInterval; let buffer: CVPixelBuffer; let captured: CFTimeInterval }
+    private typealias Item = QueuedFrame<CVPixelBuffer>
 
     let window: NSWindow
-    let mode: Mode
     var onClose: (() -> Void)?
 
     private let view = MetalView()
     private var displayLink: CADisplayLink?
     private let lock = NSLock()
-    private var queue: [Item] = []
+    private var queue = FrameQueue<CVPixelBuffer>()
+    private var planSum = 0.0, waitSum = 0.0, screenSum = 0.0
+    private var refreshLength = 1.0 / 60
     private var onScreen: CVPixelBuffer?   // keep the shown buffer alive while the GPU reads it
     private var shownCount = 0
     private var tickCount = 0
-    private var behindTicks = 0
     private var lastTickTarget: CFTimeInterval = 0
     private var missedRefreshes = 0
     private var maxDrawableWait = 0.0
@@ -35,40 +33,48 @@ final class Presenter: NSObject, NSWindowDelegate {
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let blitPSO: MTLComputePipelineState
+    private let scaler: PictureScaler
+    private var _picture = PictureSettings()
+    /// Sharpness and edge smoothing; can change while running.
+    var picture: PictureSettings {
+        get { lock.withLock { _picture } }
+        set { lock.withLock { _picture = newValue } }
+    }
+    /// Low latency: draw a frame the moment it is finished, wait for one that is nearly finished, and never carry a delay along.
+    var lateStart: Bool {
+        get { lock.withLock { _lateStart } }
+        set { lock.withLock { _lateStart = newValue; queue.prompt = newValue } }
+    }
+    private var _lateStart = true
+    private var pacer = ScreenPacer()       // keeps the line to the screen short
+    private var drawnID = 0
+    private var shortening = 0              // > 0: a frame is to be left out, for this many refreshes already
+    private let arrived = DispatchSemaphore(value: 0)
+    private var waiting = false             // only signal when someone waits, or the signals pile up
+    private var startSum = 0.0, startCount = 0
+    private(set) var pictureMs = 0.0        // GPU time of the picture stage (moving average)
     private var textureCache: CVMetalTextureCache?
 
-    init(mode: Mode, frame: NSRect, title: String) {
-        self.mode = mode
-        switch mode {
-        case .overlay:
-            window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-            window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.overlayWindow)))
-            window.ignoresMouseEvents = true
-            window.hasShadow = false
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            window.sharingType = .none   // the overlay sits on the captured game window: hide it or we capture ourselves
-        case .window:
-            window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
-            window.title = title
-            window.contentAspectRatio = frame.size
-            window.collectionBehavior = [.fullScreenPrimary]
-            window.sharingType = .readOnly   // recordable (⌘⇧5, QuickTime, OBS); only the overlay must hide
-        }
+    init(frame: NSRect, title: String) {
+        window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                          backing: .buffered, defer: false)
+        window.title = title
+        window.contentAspectRatio = frame.size
+        window.collectionBehavior = [.fullScreenPrimary]
         window.isOpaque = true
         window.backgroundColor = .black
         window.isReleasedWhenClosed = false
 
         device = MTLCreateSystemDefaultDevice()!
         commandQueue = device.makeCommandQueue()!
-        let library = try! device.makeLibrary(source: Self.shader, options: nil)
-        blitPSO = try! device.makeComputePipelineState(function: library.makeFunction(name: "fitBlit")!)
+        scaler = try! PictureScaler(device: device)
         CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
 
         let layer = view.metalLayer
         layer.device = device
         layer.pixelFormat = .bgra8Unorm
+        // Say what the colours are, so macOS matches them to the screen (untagged looks too vivid on the MacBook).
+        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.framebufferOnly = false        // written by a compute shader
         // 3, not 2: in full screen the display keeps a drawable until its refresh is over, and with
         // only 2 the next one wasn't free in time (measured 15–23 ms waits → missed refreshes). We
@@ -101,7 +107,8 @@ final class Presenter: NSObject, NSWindowDelegate {
     private var renderThread: Thread?
 
     func show() {
-        if mode == .window { window.center(); window.makeKeyAndOrderFront(nil) } else { window.orderFrontRegardless() }
+        if window.frame.origin == .zero { window.center() }      // the demo has already chosen its place
+        window.makeKeyAndOrderFront(nil)
         updateDrawableSize()
         let link = view.displayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
@@ -110,7 +117,7 @@ final class Presenter: NSObject, NSWindowDelegate {
             link.add(to: .current, forMode: .common)
             while !Thread.current.isCancelled { RunLoop.current.run(mode: .default, before: .distantFuture) }
         }
-        thread.name = "MacFrameGen presenter"
+        thread.name = "Capture120 presenter"
         thread.qualityOfService = .userInteractive
         thread.start()
         renderThread = thread
@@ -118,11 +125,31 @@ final class Presenter: NSObject, NSWindowDelegate {
 
     /// Drawable size follows the view; set on the main thread whenever the window changes.
     private func updateDrawableSize() {
-        let scale = window.backingScaleFactor
-        let size = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
-        if size.width >= 1, size.height >= 1, view.metalLayer.drawableSize != size { view.metalLayer.drawableSize = size }
+        // Full screen: draw the panel's own pixels. The LG's desktop is drawn at 5120×2880 and then shrunk
+        // to 3840×2160, which would soften a picture that was already scaled once.
+        var scale = window.backingScaleFactor
+        if window.styleMask.contains(.fullScreen), let screen = window.screen, let native = Self.nativeWidth(of: screen) {
+            scale = native / screen.frame.width
+        }
+        let size = CGSize(width: (view.bounds.width * scale).rounded(), height: (view.bounds.height * scale).rounded())
+        guard size.width >= 1, size.height >= 1, view.metalLayer.drawableSize != size else { return }
+        view.metalLayer.drawableSize = size
+        // Another size or screen has its own timing: learn it again.
+        lock.withLock { pacer.reset(); shortening = 0 }
     }
 
+    /// The panel's real width in pixels, whatever size the desktop is set to.
+    static func nativeWidth(of screen: NSScreen) -> CGFloat? {
+        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let modes = CGDisplayCopyAllDisplayModes(id, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode]
+        else { return nil }
+        return modes.filter { $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }.map { CGFloat($0.pixelWidth) }.max()
+    }
+
+    /// Size of the picture being drawn, e.g. "3840×2160".
+    var drawnSize: String { "\(Int(view.metalLayer.drawableSize.width))×\(Int(view.metalLayer.drawableSize.height))" }
+
+    func windowDidChangeScreen(_ notification: Notification) { updateDrawableSize() }
     func windowDidResize(_ notification: Notification) { updateDrawableSize() }
     func windowDidChangeBackingProperties(_ notification: Notification) { updateDrawableSize() }
     func windowDidExitFullScreen(_ notification: Notification) { updateDrawableSize() }
@@ -154,24 +181,28 @@ final class Presenter: NSObject, NSWindowDelegate {
         NSCursor.setHiddenUntilMouseMoves(true)
     }
 
-    func setFrame(_ rect: NSRect) {
-        if window.frame != rect { window.setFrame(rect, display: false); updateDrawableSize() }
-    }
-
     /// Refresh rate of the screen the output is on (60 on most external monitors, 120 on ProMotion).
     var refreshRate: Int { window.screen?.maximumFramesPerSecond ?? 60 }
 
-    /// Schedule frames: (display time, BGRA buffer, capture time). Frames can arrive out of order
-    /// (a real frame may be queued while the previous interpolation is still running), so keep
-    /// the queue sorted.
-    func enqueue(_ batch: [(CFTimeInterval, CVPixelBuffer, CFTimeInterval)]) {
+    /// Schedule frames: (display time, BGRA buffer, capture time, generated or real). They can arrive out of order
+    /// (a real frame may be queued while the previous interpolation is still running); the queue sorts them.
+    func enqueue(_ batch: [(CFTimeInterval, CVPixelBuffer, CFTimeInterval, Bool)]) {
+        let now = CACurrentMediaTime()
+        let wake: Bool = lock.withLock {
+            defer { waiting = false }
+            queue.add(batch.map { Item(time: $0.0, buffer: $0.1, captured: $0.2, generated: $0.3, ready: now) }, refresh: refreshLength)
+            return waiting
+        }
+        if wake { arrived.signal() }
+    }
+
+    /// The delay in three parts, in ms: planned by the engine, in line until its refresh, and from there to the screen.
+    /// Plus how long before the refresh the drawing started on average. Call before takeAverageLatency.
+    func takeDelayParts() -> (plan: Double, wait: Double, screen: Double, lead: Double) {
         lock.withLock {
-            for (time, buffer, captured) in batch {
-                let idx = queue.firstIndex { $0.time > time } ?? queue.count
-                queue.insert(Item(time: time, buffer: buffer, captured: captured), at: idx)
-            }
-            // Safety valve: never hold more than ~half a second of frames.
-            if queue.count > 60 { queue.removeFirst(queue.count - 60) }
+            defer { planSum = 0; waitSum = 0; screenSum = 0; startSum = 0; startCount = 0 }
+            let n = Double(max(latencyCount, 1)) / 1000
+            return (planSum / n, waitSum / n, screenSum / n, startSum / Double(max(startCount, 1)) * 1000)
         }
     }
 
@@ -194,7 +225,7 @@ final class Presenter: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Average time from capture to the refresh that shows the frame, since the last call.
+    /// Average time from capture until the screen really showed the frame, since the last call.
     func takeAverageLatency() -> Double {
         lock.withLock {
             defer { latencySum = 0; latencyCount = 0 }
@@ -202,42 +233,65 @@ final class Presenter: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Frames left out so far to shorten the line to the screen.
+    var shortened: Int { lock.withLock { pacer.shortened } }
+
+    /// Called with the time the screen really showed a frame.
+    private func shown(_ item: Item, id: Int, planned: CFTimeInterval, at real: CFTimeInterval, refresh: Double) {
+        guard real > 0 else { return }
+        lock.withLock {
+            latencySum += real - item.captured
+            planSum += item.time - item.captured; waitSum += planned - item.time; screenSum += real - planned
+            latencyCount += 1
+            pacer.shown(id: id, planned: planned, real: real, refresh: refresh)
+        }
+    }
+
     @objc private func tick(_ link: CADisplayLink) {
-        // One frame per refresh, oldest first, so a generated frame and the real frame that
-        // follows it land on consecutive refreshes. Frames are only skipped when we've fallen
-        // well behind (e.g. after a hitch), never just because the next one is also due.
         let deadline = link.targetTimestamp
         let refresh = max(link.targetTimestamp - link.timestamp, 1.0 / 240)
-        let next: Item? = lock.withLock {
+        // Nothing due yet, but the next frame is being made: wait for it, up to the last moment that is still in time.
+        // (1.3 always waited for that moment, and often found the graphics chip busy with the frame after.)
+        let length = link.targetTimestamp - link.timestamp
+        if length > 0.012, length < 0.05 {
+            while true {
+                let left: Double = lock.withLock {
+                    let left = !_lateStart || queue.isDue(deadline) ? 0 : deadline - pacer.lead - CACurrentMediaTime()
+                    waiting = left > 0
+                    return left
+                }
+                if left <= 0 { break }
+                _ = arrived.wait(timeout: .now() + left)
+            }
+        }
+        let next: (Item, Int)? = lock.withLock {
             tickCount += 1
             if lastTickTarget > 0, deadline - lastTickTarget > refresh * 1.5 {
                 missedRefreshes += Int(((deadline - lastTickTarget) / refresh).rounded()) - 1
             }
             lastTickTarget = deadline
-            // A big hitch (≥ 2.5 refreshes behind): catch up at once.
-            while queue.count >= 2, queue[1].time <= deadline, queue[0].time < deadline - 2.5 * refresh {
-                queue.removeFirst()
+            refreshLength = refresh
+            let now = CACurrentMediaTime()
+            // The line to the screen is a frame longer than it needs to be: leave one out (a generated one if possible).
+            if _lateStart {
+                if shortening == 0, pacer.shouldShorten(now: now, next: drawnID + 1) { shortening = 1 }
+                if shortening > 0 {
+                    if queue.leaveOutOne(deadline: deadline, orReal: shortening > 4) { shortening = 0; return nil }
+                    shortening += 1
+                }
             }
-            // A standing backlog of a frame or so would add that much latency forever, but dropping on
-            // every bit of jitter stutters. Drop one frame only after ~20 refreshes in a row behind.
-            if queue.count >= 2, queue[1].time <= deadline, queue[0].time <= deadline - 1.05 * refresh {
-                behindTicks += 1
-                if behindTicks >= 20 { queue.removeFirst(); behindTicks = 0 }
-            } else {
-                behindTicks = 0
-            }
-            guard let first = queue.first, first.time <= deadline else { return nil }
-            queue.removeFirst()
+            guard let next = queue.next(deadline: deadline, refresh: refresh, now: now) else { return nil }
             shownCount += 1
-            latencySum += deadline - first.captured
-            latencyCount += 1
-            return first
+            drawnID += 1
+            startSum += deadline - now; startCount += 1
+            return (next, drawnID)
         }
         guard let next else { return }
-        draw(next.buffer)
+        draw(next.0, id: next.1, planned: deadline, refresh: refresh)
     }
 
-    private func draw(_ buffer: CVPixelBuffer) {
+    private func draw(_ item: Item, id: Int, planned: CFTimeInterval, refresh: Double) {
+        let buffer = item.buffer
         let layer = view.metalLayer
         guard layer.drawableSize.width >= 1 else { return }   // size is kept up to date on the main thread
 
@@ -247,17 +301,18 @@ final class Presenter: NSObject, NSWindowDelegate {
                                                   CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvTex)
         guard let cvTex, let src = CVMetalTextureGetTexture(cvTex),
               let drawable = timedNextDrawable(layer),
-              let cb = commandQueue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return }
-        enc.setComputePipelineState(blitPSO)
-        enc.setTexture(src, index: 0)
-        enc.setTexture(drawable.texture, index: 1)
-        let w = drawable.texture.width, h = drawable.texture.height
-        enc.dispatchThreads(MTLSize(width: w, height: h, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: blitPSO.threadExecutionWidth, height: 8, depth: 1))
-        enc.endEncoding()
+              let cb = commandQueue.makeCommandBuffer(),
+              scaler.encode(cb, from: src, to: drawable.texture, settings: picture) else { return }
+        drawable.addPresentedHandler { [weak self] d in
+            self?.shown(item, id: id, planned: planned, at: d.presentedTime, refresh: refresh)
+        }
         cb.present(drawable)
         let keep = (buffer, cvTex)
-        cb.addCompletedHandler { _ in _ = keep }
+        cb.addCompletedHandler { [weak self] done in
+            _ = keep
+            let ms = (done.gpuEndTime - done.gpuStartTime) * 1000
+            self?.lock.withLock { self?.pictureMs = (self?.pictureMs ?? ms) * 0.95 + ms * 0.05 }
+        }
         cb.commit()
         onScreen = buffer
     }
@@ -269,26 +324,6 @@ final class Presenter: NSObject, NSWindowDelegate {
         lock.withLock { maxDrawableWait = max(maxDrawableWait, waited) }
         return d
     }
-
-    private static let shader = """
-    #include <metal_stdlib>
-    using namespace metal;
-    // Aspect-fit the frame into the drawable with bilinear scaling; black bars outside.
-    kernel void fitBlit(texture2d<float, access::sample> src [[texture(0)]],
-                        texture2d<float, access::write> dst [[texture(1)]],
-                        uint2 gid [[thread_position_in_grid]]) {
-        float dw = dst.get_width(), dh = dst.get_height();
-        if (gid.x >= uint(dw) || gid.y >= uint(dh)) return;
-        float sw = src.get_width(), sh = src.get_height();
-        float s = min(dw / sw, dh / sh);
-        float2 size = float2(sw, sh) * s;
-        float2 origin = (float2(dw, dh) - size) * 0.5;
-        float2 uv = (float2(gid) + 0.5 - origin) / size;
-        constexpr sampler lin(coord::normalized, filter::linear, address::clamp_to_zero);
-        float4 c = (any(uv < 0.0) || any(uv > 1.0)) ? float4(0, 0, 0, 1) : src.sample(lin, uv);
-        dst.write(float4(c.rgb, 1), gid);
-    }
-    """
 }
 
 /// A layer-hosting view backed by a CAMetalLayer.
