@@ -19,6 +19,20 @@
 
 ---
 
+## What it costs your Mac
+
+Measured on a MacBook Pro (Apple M5 Pro, 48 GB, macOS 27.3) during a real two-hour PS5 session: 1080p from
+the capture card, 4K on the monitor, frame generation on.
+
+| | While playing |
+|---|---|
+| **Disk** | 1.2 MB for the app, plus a log that stays under 1 MB |
+| **Memory** | 537 MB |
+| **Processor (CPU)** | 15 s of processor time per minute (a quarter of one core) |
+| **Graphics (GPU)** | about 55 % (the whole Mac) |
+
+"Record 2 s for tuning" (⌘⇧R) saves about 190 MB each time you use it, and only then.
+
 ## What you get
 
 - **Smoother.** 30 fps games play at 60 fps, or at 120 fps on a 120 Hz screen. The in-between frames are
